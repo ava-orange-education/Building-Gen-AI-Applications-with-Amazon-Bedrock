@@ -1,0 +1,162 @@
+{
+  "Comment": "Serverless Circuit Breaker for Amazon Bedrock",
+  "StartAt": "GetCircuitState",
+  "States": {
+    "GetCircuitState": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Parameters": {
+        "TableName": "CircuitBreakerState",
+        "Key": {
+          "ServiceId": {
+            "S.$": "$.serviceId"
+          }
+        }
+      },
+      "ResultPath": "$.circuitState",
+      "Next": "IsCircuitOpen"
+    },
+    "IsCircuitOpen": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.circuitState.Item.OpenUntil",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.circuitState.Item.OpenUntil.N",
+              "NumericGreaterThan": 0
+            }
+          ],
+          "Next": "CheckCircuitExpiry"
+        }
+      ],
+      "Default": "InvokeBedrock"
+    },
+    "CheckCircuitExpiry": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.circuitState.Item.OpenUntil.N",
+          "NumericGreaterThanPath": "$$.State.EnteredTimeEpochSeconds",
+          "Next": "FailFast"
+        }
+      ],
+      "Default": "InvokeBedrock"
+    },
+    "InvokeBedrock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${BedrockCallerFunctionArn}",
+        "Payload": {
+          "prompt.$": "$.prompt"
+        }
+      },
+      "ResultPath": "$.lambdaResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "IncrementFailureCount",
+          "ResultPath": "$.errorInfo"
+        }
+      ],
+      "Next": "ResetFailureCount"
+    },
+    "IncrementFailureCount": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "CircuitBreakerState",
+        "Key": {
+          "ServiceId": {
+            "S.$": "$.serviceId"
+          }
+        },
+        "UpdateExpression": "SET FailureCount = if_not_exists(FailureCount, :zero) + :one",
+        "ExpressionAttributeValues": {
+          ":one": {
+            "N": "1"
+          },
+          ":zero": {
+            "N": "0"
+          }
+        },
+        "ReturnValues": "UPDATED_NEW"
+      },
+      "ResultPath": "$.updateResult",
+      "Next": "ConvertFailureCountToNumber"
+    },
+    "ConvertFailureCountToNumber": {
+      "Type": "Pass",
+      "Parameters": {
+        "NumericCount.$": "States.StringToJson($.updateResult.Attributes.FailureCount.N)"
+      },
+      "ResultPath": "$.convertedFailureCount",
+      "Next": "CheckFailureThreshold"
+    },
+    "CheckFailureThreshold": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.convertedFailureCount.NumericCount",
+          "NumericGreaterThanEquals": 3,
+          "Next": "OpenCircuit"
+        }
+      ],
+      "Default": "FailWithRetryableError"
+    },
+    "OpenCircuit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "CircuitBreakerState",
+        "Key": {
+          "ServiceId": {
+            "S.$": "$.serviceId"
+          }
+        },
+        "UpdateExpression": "SET OpenUntil = :ttl",
+        "ExpressionAttributeValues": {
+          ":ttl": {
+            "N.$": "States.Format('{}', States.MathAdd($$.State.EnteredTime, 300))"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Next": "FailFast"
+    },
+    "ResetFailureCount": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "CircuitBreakerState",
+        "Key": {
+          "ServiceId": {
+            "S.$": "$.serviceId"
+          }
+        },
+        "UpdateExpression": "REMOVE FailureCount, OpenUntil"
+      },
+      "ResultPath": null,
+      "Next": "Succeed"
+    },
+    "FailFast": {
+      "Type": "Fail",
+      "Error": "CircuitOpenError",
+      "Cause": "The circuit is open for the service. Try again later."
+    },
+    "FailWithRetryableError": {
+      "Type": "Fail",
+      "Error": "TransientError",
+      "Cause": "The downstream service failed but the circuit remains closed."
+    },
+    "Succeed": {
+      "Type": "Succeed"
+    }
+  }
+}
